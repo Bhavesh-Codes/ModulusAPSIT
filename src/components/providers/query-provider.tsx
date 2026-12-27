@@ -1,7 +1,8 @@
 "use client"
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
+import { createClient } from "@/lib/supabase/client"
 
 export function QueryProvider({ children }: { children: React.ReactNode }) {
   const [queryClient] = useState(() => new QueryClient({
@@ -16,6 +17,22 @@ export function QueryProvider({ children }: { children: React.ReactNode }) {
       },
     },
   }))
+
+  const lastUserIdRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    const supabase = createClient()
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      const nextUserId = session?.user?.id ?? null
+      if (event === "SIGNED_OUT" || (lastUserIdRef.current && nextUserId !== lastUserIdRef.current)) {
+        queryClient.clear()
+      }
+      lastUserIdRef.current = nextUserId
+    })
+    return () => {
+      subscription.unsubscribe()
+    }
+  }, [queryClient])
 
   return (
     <QueryClientProvider client={queryClient}>

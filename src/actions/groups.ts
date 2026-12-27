@@ -112,15 +112,18 @@ interface ConflictQueryItem {
 async function findConflicts(
   admin: Ctx["admin"],
   communityIds: string[],
-  items: ConflictQueryItem[]
+  items: ConflictQueryItem[],
+  ownerId?: string
 ): Promise<ShareConflict[]> {
   if (communityIds.length === 0 || items.length === 0) return []
 
-  // Fill in hashes of existing vault items that were uploaded earlier.
+  // Fill in hashes of existing vault items that were uploaded earlier (scoped to ownerId when provided).
   const idsNeedingHash = items.filter((i) => i.vault_item_id && !i.content_hash).map((i) => i.vault_item_id as string)
   const storedHash = new Map<string, string | null>()
   if (idsNeedingHash.length > 0) {
-    const { data } = await admin.from("vault_items").select("id, content_hash").in("id", idsNeedingHash)
+    let q = admin.from("vault_items").select("id, content_hash").in("id", idsNeedingHash)
+    if (ownerId) q = q.eq("owner_id", ownerId)
+    const { data } = await q
     for (const row of data ?? []) storedHash.set(row.id, row.content_hash ?? null)
   }
   const hashes = items.map((i) => i.content_hash ?? (i.vault_item_id ? storedHash.get(i.vault_item_id) ?? null : null))
@@ -175,8 +178,8 @@ export async function checkShareConflicts(input: {
   items: ConflictQueryItem[]
 }): Promise<ActionResult<ShareConflict[]>> {
   return run(async () => {
-    const { admin } = await ctx()
-    return findConflicts(admin, input.communityIds ?? [], input.items ?? [])
+    const { viewer, admin } = await ctx()
+    return findConflicts(admin, input.communityIds ?? [], input.items ?? [], viewer.userId)
   })
 }
 
@@ -382,6 +385,14 @@ export async function updateShare(shareId: string, updates: UpdateShareInput): P
       if (error) throw new Error(error.message)
     }
     if (Object.keys(itemPatch).length > 0) {
+      const { data: vaultItemRow } = await admin
+        .from("vault_items")
+        .select("owner_id")
+        .eq("id", share.vault_item_id)
+        .maybeSingle()
+      if (!viewer.isAdmin && vaultItemRow?.owner_id !== viewer.userId) {
+        throw new Error("Only the item owner or an Admin can edit shared item metadata.")
+      }
       const { error } = await admin.from("vault_items").update(itemPatch).eq("id", share.vault_item_id)
       if (error) throw new Error(error.message)
     }
@@ -460,7 +471,13 @@ export async function createSubject(
 ): Promise<ActionResult<{ subject: Subject; modules: SubjectModule[] }>> {
   return run(async () => {
     const { viewer, admin } = await ctx()
-    for (const cId of input.communityIds ?? []) {
+    const communityIds = input.communityIds ?? []
+    if (communityIds.length === 0) {
+      if (!(await canContribute(admin, viewer))) {
+        throw new Error("Only community members can add subjects.")
+      }
+    }
+    for (const cId of communityIds) {
       const access = await getCommunityAccess(admin, viewer, cId)
       if (!access.permissions.canCreateSubject) {
         throw new Error("You must be a member of the group to add subjects to it.")
@@ -530,15 +547,21 @@ export async function updateSubject(
     const { data: subject } = await admin.from("subjects").select("id, created_by").eq("id", subjectId).maybeSingle()
     if (!subject) throw new Error("Subject not found.")
 
-    let canEdit = viewer.isAdmin || subject.created_by === viewer.userId
+    let canEdit = viewer.isAdmin
     if (!canEdit) {
       const { data: domains } = await admin.from("subject_domains").select("community_id").eq("subject_id", subjectId)
-      for (const d of domains ?? []) {
-        const access = await getCommunityAccess(admin, viewer, d.community_id)
-        if (access.permissions.canEditSubject(subject.created_by)) {
-          canEdit = true
-          break
+      if (!domains || domains.length === 0) {
+        canEdit = subject.created_by === viewer.userId
+      } else {
+        let allAllowed = true
+        for (const d of domains) {
+          const access = await getCommunityAccess(admin, viewer, d.community_id)
+          if (!access.permissions.canEditSubject(subject.created_by)) {
+            allAllowed = false
+            break
+          }
         }
+        canEdit = allAllowed
       }
     }
     if (!canEdit) {
@@ -580,7 +603,27 @@ export async function saveSubjectModules(
 ): Promise<ActionResult<SubjectModule[]>> {
   return run(async () => {
     const { viewer, admin } = await ctx()
-    if (!(await canContribute(admin, viewer))) throw new Error("Only community members can edit modules.")
+    const { data: subject } = await admin.from("subjects").select("id, created_by").eq("id", subjectId).maybeSingle()
+    if (!subject) throw new Error("Subject not found.")
+
+    let canEdit = viewer.isAdmin
+    if (!canEdit) {
+      const { data: domains } = await admin.from("subject_domains").select("community_id").eq("subject_id", subjectId)
+      if (!domains || domains.length === 0) {
+        canEdit = subject.created_by === viewer.userId
+      } else {
+        let allAllowed = true
+        for (const d of domains) {
+          const access = await getCommunityAccess(admin, viewer, d.community_id)
+          if (!access.permissions.canEditSubject(subject.created_by)) {
+            allAllowed = false
+            break
+          }
+        }
+        canEdit = allAllowed
+      }
+    }
+    if (!canEdit) throw new Error("You do not have permission to edit modules for this subject.")
     await assertSubjectAndModule(admin, subjectId, null)
 
     const numbers = new Set<number>()
@@ -627,12 +670,16 @@ export async function deleteSubjectModule(moduleId: string): Promise<ActionResul
     let canDelete = viewer.isAdmin
     if (!canDelete) {
       const { data: domains } = await admin.from("subject_domains").select("community_id").eq("subject_id", mod.subject_id)
-      for (const d of domains ?? []) {
-        const access = await getCommunityAccess(admin, viewer, d.community_id)
-        if (access.permissions.canDeleteModule) {
-          canDelete = true
-          break
+      if (domains && domains.length > 0) {
+        let allAllowed = true
+        for (const d of domains) {
+          const access = await getCommunityAccess(admin, viewer, d.community_id)
+          if (!access.permissions.canDeleteModule) {
+            allAllowed = false
+            break
+          }
         }
+        canDelete = allAllowed
       }
     }
     if (!canDelete) throw new Error("Only group Curators, Owners, or Admins can delete modules.")
@@ -655,13 +702,28 @@ export async function mergeSubjects(sourceId: string, targetId: string): Promise
     const { viewer, admin } = await ctx()
     let canMerge = viewer.isAdmin
     if (!canMerge) {
-      const { data: domains } = await admin.from("subject_domains").select("community_id").in("subject_id", [sourceId, targetId])
-      for (const d of domains ?? []) {
-        const access = await getCommunityAccess(admin, viewer, d.community_id)
-        if (access.permissions.canMergeSubjects) {
-          canMerge = true
-          break
+      const [{ data: srcDomains }, { data: tgtDomains }] = await Promise.all([
+        admin.from("subject_domains").select("community_id").eq("subject_id", sourceId),
+        admin.from("subject_domains").select("community_id").eq("subject_id", targetId),
+      ])
+      if (srcDomains && srcDomains.length > 0) {
+        let srcAllowed = true
+        for (const d of srcDomains) {
+          const access = await getCommunityAccess(admin, viewer, d.community_id)
+          if (!access.permissions.canMergeSubjects) {
+            srcAllowed = false
+            break
+          }
         }
+        let tgtAllowed = true
+        for (const d of tgtDomains ?? []) {
+          const access = await getCommunityAccess(admin, viewer, d.community_id)
+          if (!access.permissions.canMergeSubjects) {
+            tgtAllowed = false
+            break
+          }
+        }
+        canMerge = srcAllowed && tgtAllowed
       }
     }
     if (!canMerge) throw new Error("Only group Curators, Owners, or Admins can merge subjects.")

@@ -49,7 +49,8 @@ export async function updateSession(request: NextRequest) {
     normalizedPath === "/login" ||
     normalizedPath === "/signup" ||
     normalizedPath === "/reset" ||
-    normalizedPath.startsWith("/api/auth")
+    normalizedPath.startsWith("/api/auth") ||
+    normalizedPath === "/api/keepalive"
 
   // Unauthenticated users trying to access protected resources
   if (!user) {

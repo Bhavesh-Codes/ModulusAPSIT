@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache"
 import { createClient } from "@/lib/supabase/server"
+import { createAdminClient } from "@/lib/supabase/admin"
 import { deleteFileFromR2 } from "@/lib/r2"
 
 async function requireUser(supabase: any) {
@@ -65,7 +66,39 @@ export async function updateVaultFolder(
 
   const payload: Record<string, any> = {}
   if (updates.name) payload.name = updates.name.trim()
-  if (updates.parent_id !== undefined) payload.parent_id = updates.parent_id
+  if (updates.parent_id !== undefined) {
+    if (updates.parent_id !== null) {
+      if (updates.parent_id === folderId) {
+        throw new Error("Cannot move a folder into itself.")
+      }
+      const { data: targetParent, error: parentError } = await supabase
+        .from("folders")
+        .select("id, parent_id")
+        .eq("id", updates.parent_id)
+        .eq("owner_id", user.id)
+        .eq("scope", "vault")
+        .maybeSingle()
+      if (parentError || !targetParent) {
+        throw new Error("Target parent folder not found or access denied")
+      }
+      // Walk ancestors to prevent circular folder hierarchies
+      let cursor: string | null = targetParent.parent_id
+      for (let i = 0; i < 50 && cursor; i++) {
+        if (cursor === folderId) {
+          throw new Error("Cannot move a folder into one of its descendants.")
+        }
+        const { data: ancestor } = await supabase
+          .from("folders")
+          .select("parent_id")
+          .eq("id", cursor)
+          .eq("owner_id", user.id)
+          .eq("scope", "vault")
+          .maybeSingle()
+        cursor = ancestor?.parent_id ?? null
+      }
+    }
+    payload.parent_id = updates.parent_id
+  }
 
   const { error: updateError } = await supabase.from("folders").update(payload).eq("id", folderId)
   if (updateError) throw new Error("Failed to update folder")
@@ -129,39 +162,39 @@ export async function deleteVaultItem(itemId: string) {
   const fileRecord = vaultItem.files
 
   if (fileRecord?.r2_object_key) {
-    // Run R2 deletion and DB file deletion in parallel — they are independent
-    const [, fileDeleteResult] = await Promise.all([
-      deleteFileFromR2(fileRecord.r2_object_key).catch((r2Error) => {
-        // Don't block on R2 errors — the DB record is what matters for consistency
-        console.error("Failed to delete file from R2:", r2Error)
-      }),
-      supabase.from("files").delete().eq("id", fileRecord.id),
-    ])
+    // Atomically delete the file record first so concurrent requests cannot double-decrement
+    const { data: deletedFile, error: fileDeleteError } = await supabase
+      .from("files")
+      .delete()
+      .eq("id", fileRecord.id)
+      .eq("owner_id", user.id)
+      .select("id")
+      .maybeSingle()
 
-    if (fileDeleteResult.error) throw new Error("Failed to delete file record")
+    if (fileDeleteError) throw new Error("Failed to delete file record")
+    if (!deletedFile) {
+      revalidatePath("/vault")
+      return { success: true }
+    }
 
-    // Atomically decrement quota with a single UPDATE — no read needed, with fallback
+    await deleteFileFromR2(fileRecord.r2_object_key).catch((r2Error) => {
+      // Don't block on R2 errors — the DB record is already deleted
+      console.error("Failed to delete file from R2:", r2Error)
+    })
+
+    // Atomically decrement quota via admin client
     if (fileRecord.size_bytes) {
-      const { error: rpcError } = await supabase.rpc("decrement_storage", {
+      const admin = createAdminClient()
+      const { error: rpcError } = await admin.rpc("decrement_storage", {
         p_user_id: user.id,
         p_bytes: fileRecord.size_bytes,
       })
       if (rpcError) {
-        // Fallback if RPC is not yet created in Supabase
-        const { data: userData } = await supabase
-          .from("users")
-          .select("storage_used_bytes")
-          .eq("id", user.id)
-          .single()
-
-        if (userData) {
-          const newStorage = Math.max((userData.storage_used_bytes || 0) - fileRecord.size_bytes, 0)
-          await supabase.from("users").update({ storage_used_bytes: newStorage }).eq("id", user.id)
-        }
+        console.error("Failed to decrement storage quota:", rpcError)
       }
     }
   } else {
-    await supabase.from("vault_items").delete().eq("id", itemId)
+    await supabase.from("vault_items").delete().eq("id", itemId).eq("owner_id", user.id)
   }
 
   revalidatePath("/vault")
@@ -189,10 +222,12 @@ export async function updateVaultItem(
   if (fetchError || !vaultItem) throw new Error("Item not found or access denied")
 
   if (updates.filename && vaultItem.file_id) {
-    const { error: fileUpdateError } = await supabase
+    const admin = createAdminClient()
+    const { error: fileUpdateError } = await admin
       .from("files")
       .update({ filename: updates.filename.trim() })
       .eq("id", vaultItem.file_id)
+      .eq("owner_id", user.id)
     if (fileUpdateError) throw new Error("Failed to update filename")
   }
 
@@ -205,6 +240,18 @@ export async function updateVaultItem(
   }
 
   if (updates.folder_id !== undefined) {
+    if (updates.folder_id !== null) {
+      const { data: targetFolder, error: targetFolderErr } = await supabase
+        .from("folders")
+        .select("id")
+        .eq("id", updates.folder_id)
+        .eq("owner_id", user.id)
+        .eq("scope", "vault")
+        .maybeSingle()
+      if (targetFolderErr || !targetFolder) {
+        throw new Error("Target folder not found or access denied")
+      }
+    }
     const { error: folderUpdateError } = await supabase
       .from("vault_items")
       .update({ folder_id: updates.folder_id })
@@ -230,10 +277,27 @@ export async function createVaultLink(input: {
 
   if (!title) throw new Error("Title is required.")
   if (!url) throw new Error("URL is required.")
+  let parsedUrl: URL
   try {
-    new URL(url)
+    parsedUrl = new URL(url)
   } catch {
     throw new Error("Invalid URL format.")
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error("Only http and https URLs are allowed.")
+  }
+
+  if (input.folder_id) {
+    const { data: targetFolder, error: targetFolderErr } = await supabase
+      .from("folders")
+      .select("id")
+      .eq("id", input.folder_id)
+      .eq("owner_id", user.id)
+      .eq("scope", "vault")
+      .maybeSingle()
+    if (targetFolderErr || !targetFolder) {
+      throw new Error("Target folder not found or access denied")
+    }
   }
 
   const { data, error } = await supabase

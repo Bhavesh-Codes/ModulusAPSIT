@@ -29,26 +29,28 @@ function SignupFormContent() {
   const searchParams = useSearchParams()
   const supabase = createClient()
 
-  const redirectTarget = searchParams.get("redirectTo")
+  const rawRedirect = searchParams.get("redirectTo")
+  const redirectTarget =
+    rawRedirect && rawRedirect.startsWith("/") && !rawRedirect.startsWith("//") && !rawRedirect.startsWith("/\\")
+      ? rawRedirect
+      : null
   const loginUrl = redirectTarget
     ? `/login?redirectTo=${encodeURIComponent(redirectTarget)}`
     : "/login"
 
   const emailParam = searchParams.get("email") || ""
-  const passwordParam = searchParams.get("password") || ""
 
   const form = useForm<SignupFormValues>({
     resolver: zodResolver(signupSchema),
     defaultValues: {
       name: "",
       email: emailParam,
-      password: passwordParam,
+      password: "",
     },
   })
 
   useEffect(() => {
     if (emailParam) form.setValue("email", emailParam)
-    if (passwordParam) form.setValue("password", passwordParam)
 
     // Check for auth errors returned from OAuth or redirect
     const hashString = typeof window !== "undefined" && window.location.hash.startsWith("#")
@@ -72,7 +74,7 @@ function SignupFormContent() {
         window.history.replaceState({}, document.title, url.pathname + (url.search ? url.search : ""))
       }
     }
-  }, [emailParam, form, passwordParam, searchParams])
+  }, [emailParam, form, searchParams])
 
   async function onSubmit(data: SignupFormValues) {
     setIsLoading(true)

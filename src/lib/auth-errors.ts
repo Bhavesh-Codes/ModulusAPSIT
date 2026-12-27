@@ -7,9 +7,17 @@
 export const UNAPPROVED_EMAIL_MESSAGE =
   "This email is not in the approved list. Please use a valid faculty email address."
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 export function isUnapprovedEmailError(error: string | null | undefined): boolean {
   if (!error) return false
-  const clean = decodeURIComponent(error).trim().toLowerCase()
+  const clean = safeDecodeURIComponent(error).trim().toLowerCase()
   return (
     clean === "unapproved_email" ||
     clean.includes("database error saving new user") ||
@@ -29,7 +37,7 @@ export function isUnapprovedEmailError(error: string | null | undefined): boolea
 export function getFriendlyAuthErrorMessage(error: string | null | undefined): string {
   if (!error) return ""
 
-  const clean = decodeURIComponent(error).trim()
+  const clean = safeDecodeURIComponent(error).trim()
   const lower = clean.toLowerCase()
 
   if (isUnapprovedEmailError(clean)) {

@@ -1,6 +1,29 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { createClient as createSupabaseClient } from "@supabase/supabase-js";
+import { createAdminClient } from "@/lib/supabase/admin";
+
+const ALLOWED_AVATAR_TYPES: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+function detectImageMime(buf: Buffer): string | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return "image/png";
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString("ascii") === "GIF87a" || buf.subarray(0, 6).toString("ascii") === "GIF89a")) {
+    return "image/gif";
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  return null;
+}
 
 export async function POST(request: Request) {
   try {
@@ -23,19 +46,24 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Avatar exceeds 5MB limit." }, { status: 400 });
     }
 
-    const fileExt = file.name.split('.').pop() || 'png';
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const detectedMime = detectImageMime(buffer);
+    if (!detectedMime || !ALLOWED_AVATAR_TYPES[detectedMime] || (file.type && file.type !== detectedMime)) {
+      return NextResponse.json(
+        { error: "Only PNG, JPEG, WebP, and GIF images are allowed." },
+        { status: 400 }
+      );
+    }
+
+    const fileExt = ALLOWED_AVATAR_TYPES[detectedMime];
     const filePath = `${user.id}-${Date.now()}.${fileExt}`;
 
-    // Admin client to bypass RLS since the bucket might not have INSERT allowed for public
-    const supabaseAdmin = createSupabaseClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.SUPABASE_SERVICE_ROLE_KEY!
-    );
+    const supabaseAdmin = createAdminClient();
 
-    // Upload to Supabase 'avatars' bucket
+    // Upload to Supabase 'avatars' bucket with validated MIME type
     const { error: uploadError } = await supabaseAdmin.storage
       .from('avatars')
-      .upload(filePath, file, { upsert: true, contentType: file.type });
+      .upload(filePath, buffer, { upsert: true, contentType: detectedMime });
 
     if (uploadError) {
       console.error("Avatar upload error:", uploadError);
@@ -49,8 +77,8 @@ export async function POST(request: Request) {
 
     const publicUrl = publicUrlData.publicUrl;
 
-    // Update the profile_pic column in users table
-    const { error: dbError } = await supabase
+    // Update the profile_pic column in users table via admin client
+    const { error: dbError } = await supabaseAdmin
       .from('users')
       .update({ profile_pic: publicUrl })
       .eq('id', user.id);
@@ -64,10 +92,10 @@ export async function POST(request: Request) {
       success: true,
       profile_pic: publicUrl
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("Avatar route error:", error);
     return NextResponse.json(
-      { error: error.message || "Internal server error." },
+      { error: "Internal server error." },
       { status: 500 }
     );
   }

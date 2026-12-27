@@ -34,13 +34,13 @@ export async function GET(
     }
 
     let signedUrl: string;
+    const filename = vaultItem.files.filename || "file";
+    const mimeType = vaultItem.files.mime_type || undefined;
 
     if (action === "download") {
-      const filename = vaultItem.files.filename || "file";
-      const mimeType = vaultItem.files.mime_type || undefined;
       signedUrl = await getSignedUrlForR2Download(vaultItem.files.r2_object_key, filename, mimeType);
     } else {
-      signedUrl = await getSignedUrlForR2(vaultItem.files.r2_object_key);
+      signedUrl = await getSignedUrlForR2(vaultItem.files.r2_object_key, filename, mimeType);
     }
 
     if (searchParams.get("redirect") === "true") {
@@ -48,8 +48,8 @@ export async function GET(
     }
 
     return NextResponse.json({ url: signedUrl });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("Download GET error:", error);
-    return NextResponse.json({ error: error.message || "Internal server error" }, { status: 500 });
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

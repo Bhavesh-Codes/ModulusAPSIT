@@ -69,12 +69,50 @@ export async function deleteFileFromR2(fileName: string) {
   return await s3Client.send(command);
 }
 
-export async function getSignedUrlForR2(fileName: string) {
+const SAFE_INLINE_MIME_TYPES = new Set<string>([
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "text/plain",
+  "video/mp4",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.ms-powerpoint",
+  "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+  "application/vnd.oasis.opendocument.presentation",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-excel",
+]);
+
+export function isSafeInlineMimeType(mimeType?: string | null): boolean {
+  if (!mimeType) return false;
+  const normalized = mimeType.split(";")[0].trim().toLowerCase();
+  return SAFE_INLINE_MIME_TYPES.has(normalized);
+}
+
+export async function getSignedUrlForR2(
+  fileName: string,
+  originalFilename?: string,
+  mimeType?: string
+) {
+  if (mimeType && !isSafeInlineMimeType(mimeType)) {
+    return await getSignedUrlForR2Download(
+      fileName,
+      originalFilename || "file",
+      "application/octet-stream"
+    );
+  }
   const s3Client = getS3Client();
   const bucket = process.env.R2_BUCKET_NAME?.trim();
   const command = new GetObjectCommand({
     Bucket: bucket!,
     Key: fileName,
+    ...(mimeType && isSafeInlineMimeType(mimeType)
+      ? { ResponseContentType: mimeType }
+      : { ResponseContentDisposition: "attachment", ResponseContentType: "application/octet-stream" }),
   });
 
   return await getSignedUrl(s3Client, command, { expiresIn: 3600 });
@@ -128,7 +166,6 @@ export function resolveMimeType(filename: string, fallback?: string | null): str
     jpeg: "image/jpeg",
     webp: "image/webp",
     gif: "image/gif",
-    svg: "image/svg+xml",
     txt: "text/plain",
     mp4: "video/mp4",
     zip: "application/zip",
@@ -136,9 +173,6 @@ export function resolveMimeType(filename: string, fallback?: string | null): str
 
   if (ext && map[ext]) {
     return map[ext];
-  }
-  if (fallback && fallback !== "application/octet-stream") {
-    return fallback;
   }
   return "application/octet-stream";
 }

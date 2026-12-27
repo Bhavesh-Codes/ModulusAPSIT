@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { uploadFileToR2, resolveMimeType } from "@/lib/r2";
+import { uploadFileToR2, deleteFileFromR2, resolveMimeType } from "@/lib/r2";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 
@@ -20,13 +20,16 @@ export async function POST(request: Request) {
     const formData = await request.formData();
     const file = formData.get("file") as File | null;
     const customFilename = (formData.get("filename") as string | null)?.trim() || null;
-    
+
     // Parse tags JSON array sent by the client (e.g. '["lecture","notes"]')
     let initialTags: string[] = [];
     const tagsRaw = formData.get("tags") as string | null;
     if (tagsRaw) {
       try {
-        initialTags = JSON.parse(tagsRaw);
+        const parsedTags = JSON.parse(tagsRaw);
+        if (Array.isArray(parsedTags)) {
+          initialTags = parsedTags.filter((t): t is string => typeof t === "string").slice(0, 20);
+        }
       } catch {
         /* ignore bad JSON */
       }
@@ -35,34 +38,48 @@ export async function POST(request: Request) {
     // SHA-256 of the file, computed in the browser (used to spot duplicate shares)
     const hashRaw = (formData.get("content_hash") as string | null)?.trim().toLowerCase() || null;
     const contentHash = hashRaw && /^[a-f0-9]{64}$/.test(hashRaw) ? hashRaw : null;
-    
+
     // Optional folder_id — null means root
-    const folderId = (formData.get("folder_id") as string | null) || null;
+    const folderId = (formData.get("folder_id") as string | null)?.trim() || null;
 
     if (!file) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
 
-    if (file.size > MAX_FILE_SIZE) {
+    if (file.size <= 0 || file.size > MAX_FILE_SIZE) {
       return NextResponse.json(
-        { error: "File exceeds 4MB limit. Please upload files under 4MB." },
+        { error: "File must be between 1 byte and 4MB." },
         { status: 400 }
       );
     }
 
-    // 1. Quota Check (using admin client for minimal latency)
-    const { data: userData, error: userQueryError } = await admin
-      .from('users')
-      .select('storage_used_bytes')
-      .eq('id', user.id)
-      .maybeSingle();
+    // Verify folder_id ownership and scope if provided
+    if (folderId) {
+      const { data: folder, error: folderError } = await admin
+        .from("folders")
+        .select("id")
+        .eq("id", folderId)
+        .eq("owner_id", user.id)
+        .eq("scope", "vault")
+        .maybeSingle();
 
-    if (userQueryError) {
-      console.error("Storage lookup error:", userQueryError);
+      if (folderError || !folder) {
+        return NextResponse.json({ error: "Target folder not found." }, { status: 404 });
+      }
     }
 
-    const currentUsed = userData?.storage_used_bytes || 0;
-    if (currentUsed + file.size > MAX_STORAGE) {
+    // 1. Atomic Quota Reservation before uploading to R2
+    const { data: reserved, error: reserveError } = await admin.rpc("reserve_storage", {
+      p_user_id: user.id,
+      p_bytes: file.size,
+      p_max_bytes: MAX_STORAGE,
+    });
+
+    if (reserveError) {
+      console.error("Quota reservation error:", reserveError);
+      return NextResponse.json({ error: "Failed to verify storage quota." }, { status: 500 });
+    }
+    if (!reserved) {
       return NextResponse.json(
         { error: "Upload would exceed your 500MB storage quota." },
         { status: 400 }
@@ -72,75 +89,68 @@ export async function POST(request: Request) {
     // 2. Process & Upload to R2 through Next.js
     const targetFilename = customFilename || file.name;
     const mimeType = resolveMimeType(targetFilename, file.type);
-    const fileExt = targetFilename.split('.').pop() || 'bin';
+    const rawExt = targetFilename.split(".").pop()?.toLowerCase().replace(/[^a-z0-9]/g, "") || "";
+    const fileExt = rawExt || "bin";
     const uniqueFileName = `${user.id}/${Date.now()}-${Math.random().toString(36).substring(7)}.${fileExt}`;
-    
-    const buffer = Buffer.from(await file.arrayBuffer());
-    await uploadFileToR2(buffer, uniqueFileName, mimeType);
 
-    // 3. Database Metadata Sync
-    const { data: fileData, error: fileInsertError } = await admin
-      .from('files')
-      .insert({
-        owner_id: user.id,
-        r2_object_key: uniqueFileName,
-        filename: targetFilename,
-        mime_type: mimeType,
-        size_bytes: file.size,
-      })
-      .select()
-      .single();
+    let r2Uploaded = false;
+    try {
+      const buffer = Buffer.from(await file.arrayBuffer());
+      await uploadFileToR2(buffer, uniqueFileName, mimeType);
+      r2Uploaded = true;
 
-    if (fileInsertError || !fileData) {
-      console.error("File DB Insert Error:", fileInsertError);
-      return NextResponse.json({ error: "Database metadata sync failed." }, { status: 500 });
-    }
+      // 3. Database Metadata Sync
+      const { data: fileData, error: fileInsertError } = await admin
+        .from("files")
+        .insert({
+          owner_id: user.id,
+          r2_object_key: uniqueFileName,
+          filename: targetFilename,
+          mime_type: mimeType,
+          size_bytes: file.size,
+        })
+        .select()
+        .single();
 
-    // Insert into vault_items and update storage quota in parallel
-    const [vaultItemResult, quotaRpcResult] = await Promise.all([
-      admin
-        .from('vault_items')
+      if (fileInsertError || !fileData) {
+        throw new Error("Database metadata sync failed.");
+      }
+
+      const { data: vaultItem, error: vaultInsertError } = await admin
+        .from("vault_items")
         .insert({
           file_id: fileData.id,
           owner_id: user.id,
-          item_type: 'file',
+          item_type: "file",
           is_private: true,
           ...(contentHash ? { content_hash: contentHash } : {}),
           ...(initialTags.length > 0 ? { tags: initialTags } : {}),
           ...(folderId ? { folder_id: folderId } : {}),
         })
         .select()
-        .single(),
-      admin.rpc("increment_storage", {
-        p_user_id: user.id,
-        p_bytes: file.size,
-      }),
-    ]);
+        .single();
 
-    if (vaultItemResult.error) {
-      console.error("Vault DB Insert Error:", vaultItemResult.error);
-      return NextResponse.json({ error: "Vault linkage failed." }, { status: 500 });
-    }
-
-    if (quotaRpcResult.error) {
-      const { error: fallbackError } = await admin
-        .from('users')
-        .update({ storage_used_bytes: currentUsed + file.size })
-        .eq('id', user.id);
-      if (fallbackError) {
-        console.error("Quota increment fallback error:", fallbackError);
+      if (vaultInsertError || !vaultItem) {
+        await admin.from("files").delete().eq("id", fileData.id);
+        throw new Error("Vault linkage failed.");
       }
-    }
 
-    return NextResponse.json({
-      success: true,
-      data: fileData,
-      vaultItem: vaultItemResult.data,
-    });
-  } catch (error: any) {
+      return NextResponse.json({
+        success: true,
+        data: fileData,
+        vaultItem,
+      });
+    } catch (uploadErr) {
+      await admin.rpc("decrement_storage", { p_user_id: user.id, p_bytes: file.size });
+      if (r2Uploaded) {
+        await deleteFileFromR2(uniqueFileName).catch(() => {});
+      }
+      throw uploadErr;
+    }
+  } catch (error: unknown) {
     console.error("Upload route error:", error);
     return NextResponse.json(
-      { error: error.message || "Internal server error." },
+      { error: "Internal server error." },
       { status: 500 }
     );
   }

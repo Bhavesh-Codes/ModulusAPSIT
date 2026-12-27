@@ -51,7 +51,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     if (action === "download") {
       signedUrl = await getSignedUrlForR2Download(file.r2_object_key, file.filename || "file", file.mime_type || undefined)
     } else {
-      signedUrl = await getSignedUrlForR2(file.r2_object_key)
+      signedUrl = await getSignedUrlForR2(file.r2_object_key, file.filename || "file", file.mime_type || undefined)
     }
 
     if (searchParams.get("redirect") === "true") {
@@ -59,8 +59,8 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     }
 
     return NextResponse.json({ url: signedUrl })
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("Community Download GET error:", error)
-    return NextResponse.json({ error: error.message || "Internal server error" }, { status: 500 })
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 })
   }
 }

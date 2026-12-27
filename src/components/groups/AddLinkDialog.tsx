@@ -35,7 +35,10 @@ export function AddLinkDialog({
     if (!url.trim()) next.url = "URL is required"
     else {
       try {
-        new URL(url.trim())
+        const parsed = new URL(url.trim())
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          next.url = "Only http:// and https:// URLs are allowed"
+        }
       } catch {
         next.url = "Enter a valid URL (include https://)"
       }

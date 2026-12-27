@@ -107,14 +107,22 @@ export async function getCommunityAccess(
     }
   }
 
-  // 2. Check if the user is the owner of the community
+  // 2. Check community membership row
+  const { data: memberRow } = await admin
+    .from("community_members")
+    .select("role")
+    .eq("community_id", communityId)
+    .eq("user_id", viewer.userId)
+    .maybeSingle()
+
+  // 3. Registered owner retains owner role only while an active member
   const { data: community } = await admin
     .from("communities")
     .select("owner_id")
     .eq("id", communityId)
     .maybeSingle()
 
-  if (community?.owner_id === viewer.userId) {
+  if (community?.owner_id === viewer.userId && memberRow) {
     const permissions = computeCommunityPermissions("owner", false, viewer.userId)
     return {
       role: "owner",
@@ -124,14 +132,6 @@ export async function getCommunityAccess(
       permissions,
     }
   }
-
-  // 3. Check community membership row
-  const { data: memberRow } = await admin
-    .from("community_members")
-    .select("role")
-    .eq("community_id", communityId)
-    .eq("user_id", viewer.userId)
-    .maybeSingle()
 
   if (memberRow) {
     const role = normalizeCommunityRole(memberRow.role)
@@ -163,5 +163,6 @@ export async function canContribute(admin: AdminClient, viewer: Viewer): Promise
     .from("community_members")
     .select("community_id", { count: "exact", head: true })
     .eq("user_id", viewer.userId)
+    .in("role", ["faculty", "hod", "member", "curator", "owner"])
   return (count ?? 0) > 0
 }

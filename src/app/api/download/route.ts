@@ -1,6 +1,31 @@
 import { NextResponse } from "next/server"
 import { createClient } from "@/lib/supabase/server"
 
+function getAllowedDownloadHosts(): Set<string> {
+  const hosts = new Set<string>()
+  const accountId = process.env.R2_ACCOUNT_ID?.trim()
+  if (accountId) {
+    hosts.add(`${accountId}.r2.cloudflarestorage.com`)
+  }
+  const r2Endpoint = process.env.R2_PUBLIC_ENDPOINT?.trim()
+  if (r2Endpoint) {
+    try {
+      hosts.add(new URL(r2Endpoint).hostname.toLowerCase())
+    } catch {
+      /* ignore invalid env */
+    }
+  }
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim()
+  if (supabaseUrl) {
+    try {
+      hosts.add(new URL(supabaseUrl).hostname.toLowerCase())
+    } catch {
+      /* ignore invalid env */
+    }
+  }
+  return hosts
+}
+
 export async function GET(request: Request) {
   try {
     const supabase = await createClient()
@@ -18,8 +43,25 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: "Missing url parameter" }, { status: 400 })
     }
 
-    // Fetch upstream file (no CORS restriction from server side)
-    const upstreamRes = await fetch(fileUrl)
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(fileUrl)
+    } catch {
+      return NextResponse.json({ error: "Invalid url parameter" }, { status: 400 })
+    }
+
+    const allowedHosts = getAllowedDownloadHosts()
+    if (
+      parsedUrl.protocol !== "https:" ||
+      parsedUrl.username !== "" ||
+      parsedUrl.password !== "" ||
+      !allowedHosts.has(parsedUrl.hostname.toLowerCase())
+    ) {
+      return NextResponse.json({ error: "URL host or protocol not allowed" }, { status: 400 })
+    }
+
+    // Fetch upstream file from allowlisted storage origin without following redirects
+    const upstreamRes = await fetch(parsedUrl.toString(), { redirect: "error" })
     if (!upstreamRes.ok) {
       return NextResponse.json({ error: "Failed to fetch file from storage" }, { status: upstreamRes.status })
     }
@@ -38,10 +80,11 @@ export async function GET(request: Request) {
       headers: {
         "Content-Type": contentType,
         "Content-Disposition": disposition,
+        "X-Content-Type-Options": "nosniff",
       },
     })
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("Download proxy error:", error)
-    return NextResponse.json({ error: error.message || "Download failed" }, { status: 500 })
+    return NextResponse.json({ error: "Download failed" }, { status: 500 })
   }
 }

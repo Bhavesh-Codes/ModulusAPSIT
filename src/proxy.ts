@@ -14,8 +14,9 @@ export const config = {
      * - _next/static (static files)
      * - _next/image (image optimization files)
      * - favicon.ico / favicon.jpeg
+     * - api/keepalive (Vercel cron endpoint, secured via CRON_SECRET)
      * - image / media assets
      */
-    "/((?!_next/static|_next/image|favicon\\.ico|favicon\\.jpeg|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
+    "/((?!_next/static|_next/image|favicon\\.ico|favicon\\.jpeg|api/keepalive(?:/|$)|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
   ],
 };

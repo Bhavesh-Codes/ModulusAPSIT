@@ -73,6 +73,9 @@ async function syncMemberCount(moduleId: string) {
 
 export async function createModule(data: CreateModuleData) {
   const viewer = await getViewer()
+  if (!viewer.isPrivileged) {
+    throw new Error("Only faculty or HODs can create groups.")
+  }
   const admin = createAdminClient()
 
   const name = data.name?.trim()
@@ -271,7 +274,6 @@ export async function getModuleMembers(moduleId: string) {
     return {
       id: u.id as string,
       name: u.name as string | null,
-      email: u.email as string | null,
       profile_pic: u.profile_pic as string | null,
       role: role as CommunityRole,
       joined_at: item.joined_at as string,
@@ -330,6 +332,14 @@ export async function removeMember(moduleId: string, targetUserId: string) {
   if (error) {
     console.error("Error removing member:", error)
     throw new Error("Failed to remove member.")
+  }
+
+  if (isTargetOwner) {
+    await admin
+      .from("communities")
+      .update({ owner_id: null })
+      .eq("id", moduleId)
+      .eq("owner_id", targetUserId)
   }
 
   await syncMemberCount(moduleId)

@@ -90,7 +90,14 @@ export function ResourceCard({
           title: resource.title,
         })
       } else {
-        window.open(url, "_blank", "noopener,noreferrer")
+        try {
+          const parsed = new URL(url)
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            window.open(parsed.toString(), "_blank", "noopener,noreferrer")
+          }
+        } catch {
+          /* ignore invalid URL */
+        }
       }
       return
     }

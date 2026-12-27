@@ -28,7 +28,11 @@ function LoginFormContent() {
   const searchParams = useSearchParams()
   const supabase = createClient()
 
-  const redirectTarget = searchParams.get("redirectTo") || "/vault"
+  const rawRedirect = searchParams.get("redirectTo")
+  const redirectTarget =
+    rawRedirect && rawRedirect.startsWith("/") && !rawRedirect.startsWith("//") && !rawRedirect.startsWith("/\\")
+      ? rawRedirect
+      : "/vault"
   const emailParam = searchParams.get("email") || ""
 
   const form = useForm<LoginFormValues>({
@@ -66,9 +70,8 @@ function LoginFormContent() {
   }, [emailParam, form, searchParams])
 
   const watchedEmail = form.watch("email")
-  const watchedPassword = form.watch("password")
 
-  const signupUrl = `/signup?email=${encodeURIComponent(watchedEmail || "")}&password=${encodeURIComponent(watchedPassword || "")}${redirectTarget !== "/vault" ? `&redirectTo=${encodeURIComponent(redirectTarget)}` : ""}`
+  const signupUrl = `/signup?email=${encodeURIComponent(watchedEmail || "")}${redirectTarget !== "/vault" ? `&redirectTo=${encodeURIComponent(redirectTarget)}` : ""}`
 
   async function onSubmit(data: LoginFormValues) {
     setIsLoading(true)
